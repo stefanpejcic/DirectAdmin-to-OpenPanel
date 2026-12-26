@@ -169,6 +169,57 @@ panel_db() {
 	mariadb --defaults-extra-file=/etc/my.cnf -D panel -sN -e "$1"
 }
 
+# the backup comes from a customer: a link outside domains/ would make root read or write any file on this server
+remove_unsafe_entries() {
+    local removed
+    if [ -L "$real_backup_files_path/domains" ]; then
+        log "FATAL ERROR: domains in the backup is a link, not a folder."
+        cleanup
+        exit 1
+    fi
+    removed=$(find "$backup_dir" -path "$real_backup_files_path/domains" -prune -o ! -type f ! -type d -print -exec rm -f {} + | wc -l)
+    find "$backup_dir" \( -type b -o -type c -o -type p -o -type s \) -delete
+    find "$backup_dir" -type f -perm /6000 -exec chmod a-s {} +
+    [ "$removed" -eq 0 ] || log "WARNING: Removed $removed link(s) and special file(s) from the backup."
+}
+
+# decompresses $1 to $2, the size in the archive can be wrong and the same data is unpacked once more
+decompress_limited() {
+    local limit=$(( $(df -B1 --output=avail /tmp | tail -n 1) / 2 )) tool=cat
+    case "$1" in
+        *.zst) tool="zstd -dc --" ;;
+        *.gz)  tool="$(command -v pigz || echo gzip) -dc --" ;;
+    esac
+    $tool "$1" 2>>"$LOG_FILE" | head -c "$((limit + 1))" > "$2"
+    local status=${PIPESTATUS[0]}
+    if [ "$(stat -c %s "$2")" -gt "$limit" ]; then
+        log "WARNING: $(basename "$1") is bigger than $((limit / 1048576)) MB when extracted, not enough disk space."
+        return 1
+    fi
+    return "$status"
+}
+
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+
+# true when $1 is a real path inside $2, no links on the way
+is_inside() {
+    [[ "$(realpath -m -- "$1")/" == "$(realpath -m -- "$2")/"* ]]
+}
+
+owns_domain() {
+    [ "$(opencli domains-whoowns "$1" 2>/dev/null | awk -F': ' '{print $2}')" = "$username" ]
+}
+
+# databases are imported inside the account's own container, a dump can carry client commands like "system" and they would run here as root
+user_podman() {
+    CONTAINER_HOST=unix:///hostfs/run/user/$(id -u "$username")/podman/podman.sock podman "$@"
+}
+user_mysql() {
+    user_podman exec -i "$mysql_type" sh -c 'exec "$(command -v mariadb || command -v mysql)" -uroot "$@"' sh "$@"
+}
+
 # END HELPER FUNCTIONS
 # ======================================================================
 
@@ -223,11 +274,7 @@ prepare_extraction_source() {
 
     raw_tar_file="${backup_dir}/.raw_extract.tar"
     log "Decompressing archive once to reuse for validation and extraction"
-    if [ "$compression" = "zstd" ]; then
-        zstd -dc -- "$backup_location" > "$raw_tar_file" 2>>"$LOG_FILE" || { log "FATAL ERROR: Failed to decompress backup archive."; cleanup; exit 1; }
-    else
-        pigz -dc -- "$backup_location" > "$raw_tar_file" 2>>"$LOG_FILE" || { log "FATAL ERROR: Failed to decompress backup archive."; cleanup; exit 1; }
-    fi
+    decompress_limited "$backup_location" "$raw_tar_file" || { log "FATAL ERROR: Failed to decompress backup archive."; cleanup; exit 1; }
     extraction_source="$raw_tar_file"
 }
 
@@ -311,6 +358,7 @@ extract_da_backup() {
     # DirectAdmin backups have no top folder: backup/, domains/ and imap/ sit at the root
     real_backup_files_path="$backup_dir"
     da_conf_dir="$real_backup_files_path/backup"
+    remove_unsafe_entries
     [ -f "$da_conf_dir/user.conf" ] || { log "FATAL ERROR: backup/user.conf is missing, this doesn't look like a DirectAdmin backup"; cleanup; exit 1; }
 
     # the user's own backups don't have the username in the file name
@@ -327,10 +375,8 @@ extract_da_backup() {
     fi
 }
 
-get_mysql_type_cnf_and_socket() {
+get_mysql_type() {
     mysql_type=$(grep '^MYSQL_TYPE=' /home/$username/.env | cut -d '=' -f2 | tr -d '"')
-	mysql_socket="/home/$username/sockets/mysqld/mysqld.sock"
-	mysql_cnf="/home/$username/my.cnf"
 }
 
 reload_user_quotas() {
@@ -361,7 +407,11 @@ parse_da_metadata() {
     da_language=$(get_user_value language)
     da_created=$(get_user_value date_created)
 
-    [ -n "$main_domain" ] || { log "FATAL ERROR: user.conf has no main domain"; cleanup; exit 1; }
+    # these go into paths and commands
+    valid_domain "$main_domain" || { log "FATAL ERROR: user.conf has no usable main domain"; cleanup; exit 1; }
+    [[ "$da_email" =~ ^[A-Za-z0-9._%+][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+$ ]] || da_email=""
+    [[ "$old_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || old_ip=""
+    [[ "$da_language" =~ ^[a-z]{2} ]] || da_language=""
     da_email="${da_email:-admin@$main_domain}"
 
     # php1_select=N picks the old server's Nth PHP, and only that server's custombuild/options.conf knows the versions
@@ -397,7 +447,7 @@ php_for_select() {
 check_if_user_exists(){
     username="${new_username:-$da_username}"
     log "Username: $username${new_username:+${da_username:+ (DirectAdmin username: $da_username)}}"
-    if [[ ! "$username" =~ ^[a-z0-9_-]+$ ]]; then
+    if [[ ! "$username" =~ ^[a-z0-9_][a-z0-9_-]*$ ]]; then
         [ -n "$backup_dir" ] && rm -rf "$backup_dir"
         log "FATAL ERROR: '$username' isn't a valid username"
         exit 1
@@ -475,20 +525,32 @@ restore_files() {
     dry_run "Would restore domains/ and the home folder to the html_data volume" && return
 
     local data_dir="/home/$username/docker-data/volumes/${username}_html_data/_data"
-    mkdir -p "$data_dir/domains"
-    log "Restoring website files ($(du -sh "$real_backup_files_path/domains" 2>/dev/null | cut -f1)) to html_data volume"
+    mkdir -p "$data_dir"
 
+    # everything else in the old /home/<user>; its Maildir, trash and PHP mail log have no place here
+    # unpacked in an empty folder and before domains/, over the website files it could be written through their links
+    local home_tar home_dir="$backup_dir/.home_files"
+    home_tar=$(ls "$da_conf_dir"/home.tar{,.gz,.zst} 2>/dev/null | head -1)
+    if [ -n "$home_tar" ]; then
+        log "Restoring the rest of the home folder from $(basename "$home_tar")"
+        mkdir "$home_dir"
+        if decompress_limited "$home_tar" "$backup_dir/.home.tar"; then
+            tar -xf "$backup_dir/.home.tar" -C "$home_dir" --exclude='./Maildir' --exclude='Maildir' --exclude='./.trash' --exclude='.trash' --exclude='./.php' --exclude='.php' 2>>"$LOG_FILE" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
+        else
+            log "WARNING: $(basename "$home_tar") couldn't be restored"
+        fi
+        rm -f "$backup_dir/.home.tar"
+        find "$home_dir" \( -type b -o -type c -o -type p -o -type s \) -delete
+        [ -L "$home_dir/domains" ] && rm -f "$home_dir/domains"
+        rsync -a "$home_dir/" "$data_dir/" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
+        rm -rf "$home_dir"
+    fi
+
+    log "Restoring website files ($(du -sh "$real_backup_files_path/domains" 2>/dev/null | cut -f1)) to html_data volume"
+    mkdir -p "$data_dir/domains"
     # default, sharedip and suspended are DirectAdmin's own pages
     rm -rf "$real_backup_files_path"/domains/{default,sharedip,suspended}
     (shopt -s dotglob nullglob; mv -- "$real_backup_files_path"/domains/* "$data_dir/domains/") || rsync -a "$real_backup_files_path/domains/" "$data_dir/domains/"
-
-    # everything else in the old /home/<user>; its Maildir, trash and PHP mail log have no place here
-    if [ -f "$da_conf_dir/home.tar.zst" ] || [ -f "$da_conf_dir/home.tar.gz" ] || [ -f "$da_conf_dir/home.tar" ]; then
-        local home_tar
-        home_tar=$(ls "$da_conf_dir"/home.tar* | head -1)
-        log "Restoring the rest of the home folder from $(basename "$home_tar")"
-        tar -xaf "$home_tar" -C "$data_dir" --exclude='./Maildir' --exclude='Maildir' --exclude='./.trash' --exclude='.trash' --exclude='./.php' --exclude='.php' 2>>"$LOG_FILE" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
-    fi
 
     # same permissions and owner user-add gives the volume
     chmod -R g+w "$data_dir"
@@ -541,6 +603,11 @@ restore_domains() {
         local domain="$1" type="$2" docroot="$3" php_version="$4"
         local args=()
 
+        if ! valid_domain "$domain"; then
+            log "WARNING: Skipping $type '$domain', the name is not valid"
+            return
+        fi
+        [[ "$docroot" =~ ^[A-Za-z0-9._/-]+$ && "/$docroot/" != *"/../"* ]] || docroot="domains/$domain/public_html"
         log "Restoring $type $domain (docroot /var/www/html/$docroot${php_version:+, PHP $php_version})"
         dry_run "Would add $type $domain" && return
 
@@ -714,6 +781,12 @@ restore_dns_zones() {
         zone_name=$(basename "$zone_file" .db)
         live_zone="/etc/bind/zones/${zone_name}.zone"
 
+        # the zone can be another account's
+        if ! valid_domain "$zone_name" || ! owns_domain "$zone_name"; then
+            log "Skipping DNS zone for $zone_name: the domain wasn't added to this account"
+            continue
+        fi
+
         if [ ! -f "$live_zone" ]; then
             log "No OpenPanel DNS zone for $zone_name, skipping its DirectAdmin zone"
             continue
@@ -799,7 +872,7 @@ restore_mysql() {
 	log "Waiting for MySQL service to start... (max ${max_wait}s)"
 	waited=0
 	# on first start the image's entrypoint runs a temporary init server with skip_networking and stops it again, so wait for the real one
-	while [ "$(mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" -N -B --execute="SELECT @@skip_networking;" 2>/dev/null)" != "0" ]; do
+	while [ "$(user_mysql -N -B --execute="SELECT @@skip_networking;" 2>/dev/null </dev/null)" != "0" ]; do
 		sleep 2
 		waited=$((waited + 2))
 		if [ "$waited" -ge "$max_wait" ]; then
@@ -814,14 +887,14 @@ restore_mysql() {
 	for f in "${sql_files[@]}"; do
 		db_name=$(basename "$f" .sql)
 		log "Creating database: $db_name (${current_db}/${#sql_files[@]})"
-		mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" -e "CREATE DATABASE IF NOT EXISTS \`${db_name//\`/}\`;" || log "WARNING: couldn't create database $db_name"
+		user_mysql -e "CREATE DATABASE IF NOT EXISTS \`${db_name//\`/}\`;" </dev/null || log "WARNING: couldn't create database $db_name"
 
 		# MariaDB 10.6+ dumps start with a sandbox-mode line that MySQL can't read
 		if [ "$mysql_type" = "mysql" ] && head -1 "$f" | grep -q 'enable the sandbox mode'; then
 			sed -i '1d' "$f"
 		fi
 		log "Importing tables for database: $db_name"
-		if ! mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" "$db_name" < "$f" 2>>"$LOG_FILE"; then
+		if ! user_mysql --database="$db_name" < "$f" 2>>"$LOG_FILE"; then
 			log "WARNING: importing the tables of $db_name failed, see the errors above"
 		fi
 		current_db=$((current_db + 1))
@@ -835,7 +908,7 @@ restore_mysql() {
 	if grants_output=$(python3 -I "$script_dir/mysql/da_grants.py" "$da_conf_dir" "$grants_sql" "$grants_type" 2>&1); then
 		log "Found $grants_output"
 		grep '^-- ' "$grants_sql" | sed 's/^-- /WARNING: /' | while IFS= read -r line; do log "$line"; done
-		if mysql --defaults-file="$mysql_cnf" --socket="$mysql_socket" < "$grants_sql" 2>>"$LOG_FILE"; then
+		if user_mysql < "$grants_sql" 2>>"$LOG_FILE"; then
 			log "Database users and grants imported"
 		else
 			log "WARNING: importing database users and grants failed, see the errors above"
@@ -1045,6 +1118,8 @@ import_email_accounts_and_data() {
 	if [ ! -d "$mailserver_dir" ]; then
 		# keep the messages with the account, so they aren't lost with the extracted backup
 		local kept="/home/$username/docker-data/volumes/${username}_html_data/_data/directadmin-mail"
+		# a name the website files don't use, theirs could be a link
+		{ [ -e "$kept" ] || [ -L "$kept" ]; } && kept+="-$timestamp"
 		if [ -n "$(find "$real_backup_files_path/imap" -type f \( -path '*/cur/*' -o -path '*/new/*' \) 2>/dev/null | head -1)" ]; then
 			rsync -a --exclude='dovecot*' "$real_backup_files_path/imap/" "$kept/" >>"$LOG_FILE" 2>&1
 			local reply_dir
@@ -1069,7 +1144,9 @@ import_email_accounts_and_data() {
 	temp_email_password=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-16)
 	local openpanel_uid
 	openpanel_uid=$(id -u "$username")
-	local data_dir="/home/$username/docker-data/volumes/${username}_html_data/_data"
+	local replies="/home/$username/docker-data/volumes/${username}_html_data/_data/directadmin-autoresponders"
+	# a name the website files don't use, theirs could be a link
+	{ [ -e "$replies" ] || [ -L "$replies" ]; } && replies+="-$timestamp"
 
 	local dir domain mail_dir store_dir user hash scheme email maildir quota line name targets target catchall boxes catchall_added=false
     for dir in "$da_conf_dir"/*/; do
@@ -1088,13 +1165,18 @@ import_email_accounts_and_data() {
 		# mailboxes: backup/<domain>/email/passwd is user:<crypt hash>, the messages are in imap/<domain>/<user>/Maildir/
 		while IFS=: read -r user hash _; do
 		    [[ -z "$user" || -z "$hash" ]] && continue
+		    if [[ ! "$user" =~ ^[A-Za-z0-9_][A-Za-z0-9._%+-]*$ || ! "$hash" =~ ^!{0,2}[A-Za-z0-9./=,\$*]+$ ]]; then
+				log "WARNING: Skipping mailbox $user@$domain: the name or password can't be used here"
+				continue
+		    fi
 		    email="${user}@${domain}"
 		    log "Importing mailbox: $email"
 		    opencli email-setup email add "$email" "$temp_email_password" >/dev/null 2>&1
 		    scheme=$(mail_hash_scheme "$hash")
 		    if [ -n "$scheme" ]; then
 				# openpanel format: <user>@<domain>|{SCHEME}<hash>|<uid>
-				sed -i "/^${email}|/c\\${email}|{${scheme}}${hash}|${openpanel_uid}" "$postfix_file"
+				awk -F'|' -v e="$email" -v h="{$scheme}$hash" -v u="$openpanel_uid" 'tolower($1) == tolower(e) {print $1 "|" h "|" u; next} {print}' "$postfix_file" > "$postfix_file.import" && cat "$postfix_file.import" > "$postfix_file"
+				rm -f "$postfix_file.import"
 		    else
 				log "WARNING: $email has a password hash OpenPanel's mail server can't read, set a new password for it in OpenPanel"
 		    fi
@@ -1145,10 +1227,11 @@ import_email_accounts_and_data() {
 				targets="${line#*:}"
 				targets="${targets// /}"
 				[ -z "$name" ] || [ "$name" = "$da_username" ] || [ "$name" = "*" ] && continue
+				[[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._%+-]*$ ]] || { log "Skipping forwarder $name@$domain: the name can't be used here"; continue; }
 				IFS=',' read -ra target <<< "$targets"
 				local t
 				for t in "${target[@]}"; do
-					[[ "$t" == *@* ]] || { log "Skipping forwarder $name@$domain to '$t': only addresses can be imported"; continue; }
+					[[ "$t" =~ ^[A-Za-z0-9_][A-Za-z0-9._%+=-]*@[A-Za-z0-9.-]+$ ]] || { log "Skipping forwarder $name@$domain to '$t': only addresses can be imported"; continue; }
 					opencli email-setup alias add "$name@$domain" "$t" >/dev/null 2>&1 && log "Imported forwarder $name@$domain -> $t" || log "WARNING: couldn't import forwarder $name@$domain -> $t"
 				done
 			done < "$mail_dir/aliases"
@@ -1158,8 +1241,8 @@ import_email_accounts_and_data() {
 		local reply
 		for reply in "$mail_dir"/reply/*.msg; do
 			[ -f "$reply" ] || continue
-			mkdir -p "$data_dir/directadmin-autoresponders"
-			cp "$reply" "$data_dir/directadmin-autoresponders/$(basename "$reply" .msg)@$domain.txt"
+			mkdir -p "$replies"
+			cp "$reply" "$replies/$(basename "$reply" .msg)@$domain.txt"
 			log "WARNING: autoresponder for $(basename "$reply" .msg)@$domain isn't imported, OpenPanel has none; its message is saved in directadmin-autoresponders/ in the account's files"
 		done
 		if [ -s "$mail_dir/vacation.conf" ]; then
@@ -1167,7 +1250,7 @@ import_email_accounts_and_data() {
 		fi
 		[ "$boxes" -gt 0 ] && log "Imported $boxes mailbox(es) for $domain"
     done
-	[ -d "$data_dir/directadmin-autoresponders" ] && chown -R "$username:$username" "$data_dir/directadmin-autoresponders"
+	[ -d "$replies" ] && chown -R "$username:$username" "$replies"
 	# after the mailboxes and forwarders, so the catch-all rules leave all of them out
 	if [ "$catchall_added" = true ]; then
 		opencli email-default_sync >/dev/null 2>&1 || log "WARNING: couldn't apply the imported catch-all addresses, save them once on OpenPanel's Catch-all page"
@@ -1191,6 +1274,7 @@ ftp_accounts_import() {
 	: '
 	openpanel format: <USERNAME>|<HASHED_PASS>|<PATH>|<UID>|<GID>
 	'
+	local data_dir="/home/$username/docker-data/volumes/${username}_html_data/_data"
 	users_list="/etc/openpanel/ftp/users/${username}/users.list"
     mkdir -p "$(dirname "$users_list")"
     touch "$users_list"
@@ -1209,7 +1293,25 @@ ftp_accounts_import() {
 			pass=$(da_field "$fields" passwd)
 			folder=$(rewrite_home_path "$(da_field "$fields" path)")
 			folder="${folder%/}"
-			grep -q "^${ftp_user}|" "$users_list" && continue
+			# every domain's file can repeat an account
+			awk -F'|' -v u="$ftp_user" '$1 == u {f=1} END {exit !f}' "$users_list" && continue
+			# same rules as opencli ftp-add: the FTP server sees every home and makes its users from these lists
+			if [[ ! "${ftp_user%@*}" =~ ^[a-z0-9._-]+$ || ! "$pass" =~ ^\$[0-9a-z]+\$[A-Za-z0-9./=,\$]+$ || ! "$folder/" =~ ^/var/www/html/[A-Za-z0-9._/-]*$ || "$folder" == *..* ]]; then
+				log "SKIP: FTP account $ftp_user has a name, password or folder that can't be used here"
+				continue
+			fi
+			if [[ "$ftp_user" == *@* ]] && ! owns_domain "${ftp_user##*@}"; then
+				log "SKIP: FTP account $ftp_user, its domain wasn't added to this account"
+				continue
+			fi
+			if cat /etc/openpanel/ftp/users/*/users.list 2>/dev/null | awk -F'|' -v u="$ftp_user" '$1 == u {f=1} END {exit !f}'; then
+				log "SKIP: FTP account $ftp_user already exists on this server"
+				continue
+			fi
+			if ! is_inside "$data_dir/${folder#/var/www/html}" "$data_dir"; then
+				log "SKIP: FTP account $ftp_user, its folder is a link"
+				continue
+			fi
 
 			log "Importing: $ftp_user -> $folder"
 			echo "${ftp_user}|${pass}|${folder}|${account_uid}|${account_uid}" >> "$users_list"
@@ -1346,7 +1448,7 @@ main() {
     dry_run "Would set unlimited quota during the import" || setquota -u $username 0 0 0 0 /  # set unlimited quota while we do import!
     restore_files                                                              # domains/ and the home folder, after user-add so /home/$username belongs to the new user
     create_home_mountpoint                                                     # mount /var/www/html/ to /home/USERNAME
-    get_mysql_type_cnf_and_socket                                              # mysql or mariadb, path to socket and my.cnf logins
+    get_mysql_type                                              # mysql or mariadb, path to socket and my.cnf logins
     restore_php_version                                                        # php v needs to run before domains
     restore_domains                                                            # add domains
     restore_dns_zones                                                          # add dns
