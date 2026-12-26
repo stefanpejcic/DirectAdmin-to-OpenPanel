@@ -36,7 +36,7 @@ Not imported: redirect pointers (OpenPanel has no command for redirects, the log
 Make a backup in DirectAdmin (Admin Backup/Transfer, Reseller Backup, or the user's own Create Backup page), copy the file to the OpenPanel server and run, as root:
 
 ```
-git clone --branch podman https://github.com/caesarmind/DirectAdmin-to-OpenPanel
+git clone --branch podman https://github.com/stefanpejcic/DirectAdmin-to-OpenPanel
 ```
 
 ```
