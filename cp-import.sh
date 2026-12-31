@@ -103,6 +103,10 @@ define_data_and_log(){
     local log_dir="/var/log/openpanel/admin/imports"
     mkdir -p $log_dir
     LOG_FILE="$log_dir/${base_name_no_ext}_${timestamp}.log"
+    one_import_per_reseller "$@"
+    # also when the import stops half-way
+    trap on_exit EXIT
+    trap 'exit 143' HUP INT TERM
     echo "Import started, log file: $LOG_FILE"
     main
 }
@@ -114,7 +118,7 @@ command_exists() {
 install_dependencies() {
     log "Checking and installing dependencies..."
     install_needed=false
-    commands=(jq curl rsync tar python3 openssl)
+    commands=(jq curl tar python3 openssl)
 
 	[[ "$backup_filename" == *.gz ]] && commands+=(pigz)
 	[[ "$backup_filename" == *.zst ]] && commands+=(zstd)
@@ -161,7 +165,7 @@ get_server_ipv4(){
 }
 
 validate_plan_exists(){
-	opencli plan-list --json | grep -qw "$plan_name" || { log "FATAL ERROR: Plan name '$plan_name' does not exist."; exit 1; }
+	opencli plan-list --json | jq -e --arg name "$plan_name" 'any(.[]; .name == $name)' >/dev/null 2>&1 || { log "FATAL ERROR: Plan name '$plan_name' does not exist."; exit 1; }
 }
 
 # runs a query on OpenPanel's own database
@@ -172,6 +176,8 @@ panel_db() {
 # the backup comes from a customer: a link outside domains/ would make root read or write any file on this server
 remove_unsafe_entries() {
     local removed
+    # first, the commands below would change such a file too
+    check_hard_links "$backup_dir"
     if [ -L "$real_backup_files_path/domains" ]; then
         log "FATAL ERROR: domains in the backup is a link, not a folder."
         cleanup
@@ -185,7 +191,8 @@ remove_unsafe_entries() {
 
 # decompresses $1 to $2, the size in the archive can be wrong and the same data is unpacked once more
 decompress_limited() {
-    local limit=$(( $(df -B1 --output=avail /tmp | tail -n 1) / 2 )) tool=cat
+    local limit tool=cat
+    limit=$(unpack_limit)
     case "$1" in
         *.zst) tool="zstd -dc --" ;;
         *.gz)  tool="$(command -v pigz || echo gzip) -dc --" ;;
@@ -193,10 +200,17 @@ decompress_limited() {
     $tool "$1" 2>>"$LOG_FILE" | head -c "$((limit + 1))" > "$2"
     local status=${PIPESTATUS[0]}
     if [ "$(stat -c %s "$2")" -gt "$limit" ]; then
-        log "WARNING: $(basename "$1") is bigger than $((limit / 1048576)) MB when extracted, not enough disk space."
+        log "WARNING: $(basename "$1") is bigger than $((limit / 1048576)) MB when extracted, there isn't enough room for it."
         return 1
     fi
     return "$status"
+}
+
+# true when every path in tar $1 stays inside the folder it's unpacked in
+safe_tar_paths() {
+    local entries
+    entries=$(tar -tf "$1" 2>>"$LOG_FILE") || return 1
+    ! grep -qE '^/|(^|/)\.\.(/|$)' <<< "$entries"
 }
 
 valid_domain() {
@@ -218,6 +232,208 @@ user_podman() {
 }
 user_mysql() {
     user_podman exec -i "$mysql_type" sh -c 'exec "$(command -v mariadb || command -v mysql)" -uroot "$@"' sh "$@"
+}
+
+# ----------------------------------------------------------------------
+# IMPORTS BY RESELLERS
+
+# OpenAdmin only runs this script for a reseller when it finds this line
+RESELLER_IMPORT=1
+
+fatal() {
+    log "FATAL ERROR: $1"
+    exit 1
+}
+
+# runs on every exit, a reseller can't clean up a half-made account and it would count toward their limits
+on_exit() {
+    local status=$?
+    trap - EXIT ERR
+    # OpenAdmin shows an import as failed by this text
+    if [ "$status" -ne 0 ] && ! grep -q "FATAL ERROR:" "$LOG_FILE"; then
+        log "FATAL ERROR: The import was stopped before it finished."
+    fi
+    if [ -n "$reseller" ] && [ "$account_created" = true ] && [ "$import_done" != true ]; then
+        log "Removing the unfinished account $username"
+        opencli user-delete "$username" -y >/dev/null 2>&1 </dev/null || log "WARNING: couldn't remove the account, ask the server administrator to delete it"
+    fi
+    [ -n "$backup_dir" ] && rm -rf "$backup_dir"
+    exit "$status"
+}
+
+# two imports at once would both see the same free space in the reseller's limits
+one_import_per_reseller() {
+    [ -n "$reseller" ] || return 0
+    [[ "$reseller" =~ ^[A-Za-z0-9._-]+$ ]] || { reseller=""; fatal "Invalid reseller name."; }
+    [ "$RESELLER_LOCK" = "$reseller" ] && return 0
+    command_exists flock || fatal "The flock command is missing on this server."
+    # -o so the containers and jobs started by the import don't keep the lock
+    RESELLER_LOCK="$reseller" flock -n -o -E 75 "/run/openpanel-import-$reseller.lock" bash "$0" "$@"
+    local status=$?
+    if [ "$status" -eq 75 ]; then
+        log_paths_are
+        fatal "Another import of yours is still running, try again when it's done."
+    fi
+    exit "$status"
+}
+
+# sets how much the new account can take: its plan or what the reseller has left, whichever is less, 0 is unlimited
+get_reseller_room() {
+    room_kb=0
+    room_inodes=0
+    [ -n "$reseller" ] || return 0
+    local file="/etc/openpanel/openadmin/resellers/$reseller.json" plan gb max used
+    # the saved usage can be hours old
+    opencli files-calculate_resellers_storage >/dev/null 2>&1 </dev/null
+    max=$(jq -r '((.max_disk_blocks // 0) | tonumber? // 0) | floor' "$file" 2>/dev/null)
+    used=$(jq -r '((.current_disk_blocks // 0) | tonumber? // 0) | floor' "$file" 2>/dev/null)
+    [[ "$max" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] || fatal "Couldn't read the limits of reseller $reseller."
+    plan=$(opencli plan-list --json | jq -c --arg name "$plan_name" 'first(.[] | select(.name == $name))')
+    gb=$(jq -r '.disk_limit // empty' <<< "$plan" | grep -oE '^[0-9]+')
+    room_inodes=$(jq -r '.inodes_limit // empty' <<< "$plan" | grep -oE '^[0-9]+')
+    [[ -n "$gb" && -n "$room_inodes" ]] || fatal "Couldn't read the limits of plan '$plan_name'."
+    room_kb=$((gb * 1024000))
+    if [ "$max" -gt 0 ]; then
+        [ "$used" -lt "$max" ] || fatal "You have reached your maximum disk usage."
+        if [ "$room_kb" -eq 0 ] || [ $((max - used)) -lt "$room_kb" ]; then
+            room_kb=$((max - used))
+        fi
+    fi
+}
+
+# prints how many bytes can be unpacked: half of the free space, the same data is written once more later, and never more than the account can take
+unpack_limit() {
+    local limit
+    limit=$(( $(df -B1 --output=avail "$backup_dir" | tail -n 1) / 2 ))
+    if [ "${room_kb:-0}" -gt 0 ] && [ $((room_kb * 1024)) -lt "$limit" ]; then
+        limit=$((room_kb * 1024))
+    fi
+    echo "$limit"
+}
+
+# many small files can use up the inodes long before the space
+check_entry_count() {
+    local count="$1" free
+    free=$(df --output=iavail "$backup_dir" | tail -n 1 | tr -dc '0-9')
+    if [ "${free:-0}" -gt 0 ] && [ "$count" -gt $((free / 2)) ]; then
+        fatal "The backup has $count files, too many for the free inodes on this server."
+    fi
+    if [ "${room_inodes:-0}" -gt 0 ] && [ "$count" -gt "$room_inodes" ]; then
+        fatal "The backup has $count files, more than the plan '$plan_name' allows ($room_inodes)."
+    fi
+}
+
+# a file in the backup that is also linked from outside of it is a file of this server
+check_hard_links() {
+    local outside
+    outside=$(find "$1" -type f -links +1 -printf '%i %n\n' | sort | uniq -c | awk '$1 != $3' | wc -l)
+    [ "$outside" -eq 0 ] || fatal "The backup links to files outside of it."
+}
+
+# the unpacked backup has to fit in what the account can take, before anything is created
+check_reseller_size() {
+    [ "${room_kb:-0}" -gt 0 ] || return 0
+    local size apparent
+    size=$(du -sk "$backup_dir" | cut -f1)
+    apparent=$(du -sk --apparent-size "$backup_dir" | cut -f1)
+    [ "$apparent" -gt "$size" ] && size="$apparent"
+    [ "$size" -le "$room_kb" ] || fatal "The unpacked backup has $((size / 1024)) MB and this account can use $((room_kb / 1024)) MB, by its plan and your disk limit."
+}
+
+# a domain that is already on this server stops a reseller's import before anything is created
+check_backup_domains() {
+    [ -n "$reseller" ] || return 0
+    local domains domain
+    domains=$(LOG_FILE=/dev/null; listing_domains=true; restore_domains 2>/dev/null | sed -n 's/^IMPORT_DOMAIN //p' | sort -u)
+    [ -n "$domains" ] || fatal "No domains found in the backup."
+    while IFS= read -r domain; do
+        opencli domains-whoowns "$domain" 2>/dev/null </dev/null | grep -q "not found in the database." \
+            || fatal "Domain $domain already exists on this server, nothing was imported."
+    done <<< "$domains"
+    log "None of the $(wc -l <<< "$domains") domain(s) in the backup exist on this server yet"
+}
+
+# ----------------------------------------------------------------------
+# THE ACCOUNT'S OWN FOLDERS
+# code from the backup can already run while the import works, so root never writes there: everything is done as the account, or in a folder checked after it's opened
+
+as_account() {
+    local uid gid
+    uid=$(id -u "$username") && gid=$(id -g "$username") && [ "$uid" -ge 1000 ] || return 1
+    (cd / && exec env -i PATH="$PATH" HOME="/home/$username" setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs "$@")
+}
+
+# replaces the content of $1 with stdin
+write_as_account() {
+    as_account sh -c 'cat > "$1"' sh "$1"
+}
+
+# edits file $1 with the rest as sed arguments, without replacing the file since its group matters
+edit_as_account() {
+    as_account sh -c 'f="$1"; shift; new=$(sed "$@" "$f" && echo .) && printf "%s" "${new%.}" > "$f"' sh "$@"
+}
+
+read_env() {
+    as_account sed -n "s/^$1=//p" "/home/$username/.env" | head -n 1 | tr -d '"[:space:]'
+}
+
+# copies what is in folder $1 to folder $2 of the account, the rest are options for tar
+copy_as_account() {
+    local from="$1" to="$2"
+    shift 2
+    as_account mkdir -p -- "$to" || return 1
+    (set -o pipefail; cd "$from" && find . -mindepth 1 -maxdepth 1 -print0 | tar --sparse "$@" -cf - --null -T - 2>>"$LOG_FILE" | as_account tar -C "$to" -xpf - 2>>"$LOG_FILE")
+}
+
+# moves what is in folder $1 of the backup to folder $2 of the account, by renaming when both are on one disk
+move_to_account() {
+    local from="$1" to="$2"
+    # still in root's own folder, nobody can swap anything under chown and chmod
+    chmod -R g+w "$from"
+    chown -R "$username:$username" "$from"
+    as_account mkdir -p -- "$to" || return 1
+    python3 -I - "$from" "$to" 2>/dev/null <<'PY'
+import os, sys
+src, dst = sys.argv[1:3]
+fd = os.open(dst, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+# a link anywhere on the way opened another folder
+if os.readlink("/proc/self/fd/%d" % fd) != os.path.realpath("/home") + dst[len("/home"):]:
+    sys.exit("not a real folder")
+for name in os.listdir(src):
+    try:
+        os.rename(os.path.join(src, name), name, dst_dir_fd=fd)
+    except OSError:
+        pass
+PY
+    # another disk or a folder that is already there
+    [ -z "$(ls -A "$from")" ] || copy_as_account "$from" "$to"
+}
+
+# starts one of the account's services, compose has to run as the account since its files are the account's
+account_compose() {
+    if opencli podman "$username" --socket >/dev/null 2>&1; then
+        opencli podman "$username" compose "$@" </dev/null
+    elif [ -z "$reseller" ]; then
+        # OpenPanel before 2.0.36
+        (cd "/home/$username" && CONTAINER_HOST=unix:///hostfs/run/user/$(id -u "$username")/podman/podman.sock podman-compose "$@")
+    else
+        return 1
+    fi
+}
+
+# saves a certificate or key where domains-ssl reads it from
+put_ssl_file() {
+    as_account sh -c 'umask 077; rm -f -- "$1"; cat > "$1"' sh "$2" < "$1"
+}
+
+# user-add prints the new password, it has no place in the log
+hide_password() {
+    sed -E 's/(with password:? *)[^ ]+/\1<hidden>/I'
+}
+
+# who started the import, for the account's activity log
+imported_by() {
+    if [ -n "$reseller" ]; then echo "Reseller $reseller"; else echo "Administrator ROOT user"; fi
 }
 
 # END HELPER FUNCTIONS
@@ -266,7 +482,8 @@ check_if_valid_da_backup() {
 prepare_extraction_source() {
     local backup_location="$1"
 
-    if [ "$compression" = "none" ]; then
+    # a reseller's file is copied first, it's read more than once and a new upload could replace it in between
+    if [ "$compression" = "none" ] && [ -z "$reseller" ]; then
         raw_tar_file=""
         extraction_source="$backup_location"
         return
@@ -310,6 +527,7 @@ validate_archive_paths() {
             fi
         done
     done <<< "$entries"
+    check_entry_count "$(wc -l <<< "$entries")"
 }
 
 # ======================================================================
@@ -376,12 +594,13 @@ extract_da_backup() {
 }
 
 get_mysql_type() {
-    mysql_type=$(grep '^MYSQL_TYPE=' /home/$username/.env | cut -d '=' -f2 | tr -d '"')
+    mysql_type=$(read_env MYSQL_TYPE)
+    [[ "$mysql_type" =~ ^[a-z]+$ ]] || mysql_type="mysql"
 }
 
 reload_user_quotas() {
 	dry_run "Would reload quotas for all users" && return
-	nohup bash -c 'opencli user-quota' >/dev/null 2>&1 &
+	nohup bash -c 'opencli user-quota; opencli files-calculate_resellers_storage' >/dev/null 2>&1 &
 	disown
 }
 
@@ -477,23 +696,24 @@ check_if_user_exists(){
 # ======================================================================
 # CREATE OPENPANEL USER
 create_new_user() {
-	local reseller_arg=""
+	local reseller_arg=()
 
 	dry_run "Would create user $username${reseller:+ for reseller $reseller} with email $da_email and plan $plan_name" && return
 
 	if [ -n "$reseller" ]; then
 	    log "Creating openpanel user for reseller $reseller and configuring services.."
-	    reseller_arg="--reseller=$reseller"
+	    reseller_arg=(--reseller="$reseller")
 	else
 	    log "Creating openpanel user and configuring services.."
 	fi
 
-	create_user_command=$(opencli user-add "$username" generate "$da_email" "$plan_name" $reseller_arg ${sql_type:+--sql=$sql_type} --no-sentinel 2>&1)
+	create_user_command=$(opencli user-add "$username" generate "$da_email" "$plan_name" "${reseller_arg[@]}" ${sql_type:+--sql=$sql_type} --no-sentinel 2>&1)
 	local user_add_status=$?
 
-    # user-add prints the generated password, which shouldn't end up in the import log
+    [ "$user_add_status" -eq 0 ] && account_created=true
+
     while IFS= read -r line; do
-        log "$(sed -E 's/(with password:? *)[^ ]+/\1<hidden>/I' <<< "$line")"
+        log "$(hide_password <<< "$line")"
     done <<< "$create_user_command"
 
 	# user-add can fail after it already wrote docker-compose.yml, so check its exit code and the account
@@ -520,50 +740,60 @@ create_new_user() {
 
 # ======================================================================
 # FILES
+# everything else in the old /home/<user>; its Maildir, trash and PHP mail log have no place here
+# unpacked in an empty folder, over the website files it could be written through their links
+unpack_home_files() {
+    local home_tar
+    home_tar=$(ls "$da_conf_dir"/home.tar{,.gz,.zst} 2>/dev/null | head -1)
+    [ -n "$home_tar" ] || return 0
+    log "Unpacking the rest of the home folder from $(basename "$home_tar")"
+    home_files_dir="$backup_dir/.home_files"
+    mkdir "$home_files_dir"
+    if ! decompress_limited "$home_tar" "$backup_dir/.home.tar"; then
+        # a reseller can't see that the size was the reason later, so stop now
+        [ -z "$reseller" ] || fatal "$(basename "$home_tar") couldn't be unpacked."
+        log "WARNING: $(basename "$home_tar") couldn't be restored"
+    elif ! safe_tar_paths "$backup_dir/.home.tar"; then
+        log "WARNING: $(basename "$home_tar") is damaged or has paths outside the home folder, it was not restored"
+    else
+        check_entry_count "$(tar -tf "$backup_dir/.home.tar" 2>/dev/null | wc -l)"
+        tar --no-same-owner -xf "$backup_dir/.home.tar" -C "$home_files_dir" --exclude='./Maildir' --exclude='Maildir' --exclude='./.trash' --exclude='.trash' --exclude='./.php' --exclude='.php' 2>>"$LOG_FILE" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
+    fi
+    rm -f "$backup_dir/.home.tar" "$home_tar"
+    check_hard_links "$home_files_dir"
+    find "$home_files_dir" \( -type b -o -type c -o -type p -o -type s \) -delete
+    find "$home_files_dir" -type f -perm /6000 -exec chmod a-s {} +
+    if [ -L "$home_files_dir/domains" ]; then
+        rm -f "$home_files_dir/domains"
+    fi
+}
+
 # /home/<user> on DirectAdmin becomes the account's files, so domains/<domain>/public_html keeps its path under /var/www/html/
 restore_files() {
     dry_run "Would restore domains/ and the home folder to the html_data volume" && return
 
     local data_dir="/home/$username/docker-data/volumes/${username}_html_data/_data"
-    mkdir -p "$data_dir"
 
-    # everything else in the old /home/<user>; its Maildir, trash and PHP mail log have no place here
-    # unpacked in an empty folder and before domains/, over the website files it could be written through their links
-    local home_tar home_dir="$backup_dir/.home_files"
-    home_tar=$(ls "$da_conf_dir"/home.tar{,.gz,.zst} 2>/dev/null | head -1)
-    if [ -n "$home_tar" ]; then
-        log "Restoring the rest of the home folder from $(basename "$home_tar")"
-        mkdir "$home_dir"
-        if decompress_limited "$home_tar" "$backup_dir/.home.tar"; then
-            tar -xf "$backup_dir/.home.tar" -C "$home_dir" --exclude='./Maildir' --exclude='Maildir' --exclude='./.trash' --exclude='.trash' --exclude='./.php' --exclude='.php' 2>>"$LOG_FILE" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
-        else
-            log "WARNING: $(basename "$home_tar") couldn't be restored"
-        fi
-        rm -f "$backup_dir/.home.tar"
-        find "$home_dir" \( -type b -o -type c -o -type p -o -type s \) -delete
-        [ -L "$home_dir/domains" ] && rm -f "$home_dir/domains"
-        rsync -a "$home_dir/" "$data_dir/" || log "WARNING: some files from $(basename "$home_tar") couldn't be restored"
-        rm -rf "$home_dir"
+    if [ -d "$home_files_dir" ]; then
+        log "Restoring the rest of the home folder"
+        move_to_account "$home_files_dir" "$data_dir" || log "WARNING: some files from the home folder couldn't be restored"
     fi
 
     log "Restoring website files ($(du -sh "$real_backup_files_path/domains" 2>/dev/null | cut -f1)) to html_data volume"
-    mkdir -p "$data_dir/domains"
     # default, sharedip and suspended are DirectAdmin's own pages
     rm -rf "$real_backup_files_path"/domains/{default,sharedip,suspended}
-    (shopt -s dotglob nullglob; mv -- "$real_backup_files_path"/domains/* "$data_dir/domains/") || rsync -a "$real_backup_files_path/domains/" "$data_dir/domains/"
-
-    # same permissions and owner user-add gives the volume
-    chmod -R g+w "$data_dir"
-    chown -R "$username:$username" "$data_dir"
+    if [ -d "$real_backup_files_path/domains" ]; then
+        move_to_account "$real_backup_files_path/domains" "$data_dir/domains" || log "WARNING: some website files couldn't be restored"
+    fi
 }
 
 create_home_mountpoint() {
     dry_run "Would mount the html_data volume at /home/$username/ in the PHP containers" && return
 
-sed -i '/^[[:space:]]*volumes:[[:space:]]*$/{
+edit_as_account "/home/$username/docker-compose.yml" '/^[[:space:]]*volumes:[[:space:]]*$/{
   N
   /- html_data:\/var\/www\/html\// s|$|\n      - html_data:/home/${CONTEXT}/|
-}' /home/$username/docker-compose.yml
+}'
 
 }
 
@@ -608,6 +838,11 @@ restore_domains() {
             return
         fi
         [[ "$docroot" =~ ^[A-Za-z0-9._/-]+$ && "/$docroot/" != *"/../"* ]] || docroot="domains/$domain/public_html"
+        # only the names, for the check before the account is made
+        if [ "$listing_domains" = true ]; then
+            echo "IMPORT_DOMAIN $domain"
+            return
+        fi
         log "Restoring $type $domain (docroot /var/www/html/$docroot${php_version:+, PHP $php_version})"
         dry_run "Would add $type $domain" && return
 
@@ -802,6 +1037,13 @@ restore_dns_zones() {
         merged_zone="${live_zone}.import"
         merge_dns_zone "$zone_name" "$zone_file" "$live_zone" > "$merged_zone"
 
+            # these make the DNS server read other files, no backup needs them
+            if grep -aqiE '^[[:space:]]*\$(INCLUDE|GENERATE)' "$merged_zone"; then
+                log "WARNING: imported DNS zone for $zone_name has directives that can't be used here, keeping OpenPanel's default zone"
+                rm -f "$merged_zone"
+                continue
+            fi
+
         # bind refuses a whole zone over one bad record, so only install what it accepts and keep OpenPanel's zone otherwise
         check_output=$(podman exec -i openpanel_dns named-checkzone "$zone_name" /dev/stdin < "$merged_zone" 2>&1)
         check_status=$?
@@ -845,28 +1087,30 @@ restore_mysql() {
 	local grants_type="$mysql_type"
 	if [ "$mysql_type" = "mysql" ]; then
 		local mysql_version
-		mysql_version=$(grep -m1 '^MYSQL_VERSION=' "/home/$username/.env" | cut -d= -f2 | tr -d '"')
+		mysql_version=$(read_env MYSQL_VERSION)
 		if [[ ! "$mysql_version" =~ ^8\.(0|4)(\.|$) ]]; then
 			if CONTAINER_HOST=unix:///hostfs/run/user/$(id -u $username)/podman/podman.sock podman container exists mysql 2>/dev/null; then
 				log "WARNING: this account already runs MySQL $mysql_version, which can't use the DirectAdmin password hashes; the database users get random passwords"
 				grants_type="mysql-nohash"
 			else
 				log "Using MySQL 8.4 instead of $mysql_version for this account, so the DirectAdmin database passwords keep working (MySQL 9.0 and newer can't read their hashes)"
-				sed -i 's/^MYSQL_VERSION=.*/MYSQL_VERSION="8.4"/' "/home/$username/.env"
+				edit_as_account "/home/$username/.env" 's/^MYSQL_VERSION=.*/MYSQL_VERSION="8.4"/'
 				mysql_version="8.4"
 			fi
 		fi
-		if [[ "$mysql_version" =~ ^8\.4 ]] && ! grep -q '^mysql-native-password' "/home/$username/custom.cnf" 2>/dev/null; then
-			if grep -q '^\[mysqld\]' "/home/$username/custom.cnf" 2>/dev/null; then
-				sed -i '/^\[mysqld\]/a mysql-native-password=ON' "/home/$username/custom.cnf"
+		local custom_cnf
+		custom_cnf=$(as_account cat "/home/$username/custom.cnf" 2>/dev/null)
+		if [[ "$mysql_version" =~ ^8\.4 ]] && ! grep -q '^mysql-native-password' <<< "$custom_cnf"; then
+			if grep -q '^\[mysqld\]' <<< "$custom_cnf"; then
+				edit_as_account "/home/$username/custom.cnf" '/^\[mysqld\]/a mysql-native-password=ON'
 			else
-				printf '[mysqld]\nmysql-native-password=ON\n' >> "/home/$username/custom.cnf"
+				printf '%s\n[mysqld]\nmysql-native-password=ON\n' "$custom_cnf" | write_as_account "/home/$username/custom.cnf"
 			fi
 		fi
 	fi
 
 	log "Initializing $mysql_type service for user"
-	cd "/home/$username/" && CONTAINER_HOST=unix:///hostfs/run/user/$(id -u $username)/podman/podman.sock podman-compose up -d "$mysql_type" >/dev/null 2>&1
+	account_compose up -d "$mysql_type" >/dev/null 2>&1
 
 	local max_wait=300
 	log "Waiting for MySQL service to start... (max ${max_wait}s)"
@@ -932,11 +1176,12 @@ restore_cron() {
     fi
 
     ofelia_cron_path="/home/${username}/crons.ini"
-    : > "$ofelia_cron_path"
+    local new_crons="$backup_dir/.crons.ini"
+    : > "$new_crons"
 
     # PHP jobs run in the account's own PHP container
     local default_php php_container
-    default_php=$(grep -E '^DEFAULT_PHP_VERSION=' "/home/$username/.env" | cut -d= -f2 | tr -d '"[:space:]')
+    default_php=$(read_env DEFAULT_PHP_VERSION)
     php_container="php-fpm-${default_php#php}"
 
     local job_index=1 job_found=false active_found=false cron_line schedule command container_name comment_prefix
@@ -951,7 +1196,7 @@ restore_cron() {
             schedule=$(awk '{print $1}' <<< "$cron_line")
             command=$(sed -E 's/^[[:space:]]*[^[:space:]]+[[:space:]]+//' <<< "$cron_line")
             if [ "$schedule" = "@reboot" ]; then
-                log "Skipping @reboot cron job, the cron service can't run it: $command"
+                log "Skipping an @reboot cron job, the cron service can't run it"
                 continue
             fi
         else
@@ -974,7 +1219,7 @@ restore_cron() {
             # anything else comes in disabled, the same way OpenPanel saves a disabled job, so it can be checked and turned on there
             container_name="$php_container"
             comment_prefix="#"
-            log "Imported cron job as disabled, check it and enable it in OpenPanel: $command"
+            log "Imported cron job ${username}_job_$job_index as disabled, check it and enable it in OpenPanel"
         fi
         [ -z "$comment_prefix" ] && active_found=true
 
@@ -984,20 +1229,20 @@ restore_cron() {
             echo "${comment_prefix}container = $container_name"
             echo "${comment_prefix}command = $command"
             echo
-        } >> "$ofelia_cron_path"
+        } >> "$new_crons"
 
         ((job_index++))
     done < "$crontab"
 
+    write_as_account "$ofelia_cron_path" < "$new_crons"
     if [ "$job_found" = true ] && [ "$active_found" = false ]; then
         log "Converted crontab to Ofelia config at: $ofelia_cron_path, all jobs disabled so the cron service isn't started"
     elif [ "$job_found" = true ]; then
         log "Converted crontab to Ofelia config at: $ofelia_cron_path"
         log "Starting Cron service"
-        (cd /home/$username && CONTAINER_HOST=unix:///hostfs/run/user/$(id -u $username)/podman/podman.sock podman-compose up -d cron >/dev/null 2>&1)
+        account_compose up -d cron >/dev/null 2>&1
     else
         log "No cron jobs found in file, not starting cron service"
-        rm -f "$ofelia_cron_path"
     fi
 }
 
@@ -1038,14 +1283,14 @@ restore_ssl() {
         else
             # domains-ssl only reads the files from the account's /var/www/html/
             name=".da-import-ssl-$domain"
-            install -m 600 -o "$username" -g "$username" "$cert_file" "$data_dir/$name.crt"
-            install -m 600 -o "$username" -g "$username" "$key_file" "$data_dir/$name.key"
+            put_ssl_file "$cert_file" "$data_dir/$name.crt"
+            put_ssl_file "$key_file" "$data_dir/$name.key"
             log "Installing custom SSL certificate for $domain (${issuer#issuer=})"
             output=$(opencli domains-ssl "$domain" custom "/var/www/html/$name.crt" "/var/www/html/$name.key" 2>&1)
             while IFS= read -r line; do
                 log "$line"
             done <<< "$output"
-            rm -f "$data_dir/$name.crt" "$data_dir/$name.key"
+            as_account rm -f -- "$data_dir/$name.crt" "$data_dir/$name.key"
             installed=$((installed + 1))
         fi
         rm -f "$cert_file" "$key_file"
@@ -1075,7 +1320,7 @@ restore_locale() {
     if [ "$locale_code" = "en" ] || [ -d "/etc/openpanel/openpanel/translations/$locale_code" ]; then
         dry_run "Would set locale:$locale_code for OpenPanel UI" && return
         log "Setting locale:$locale_code for OpenPanel UI"
-        echo "$locale_code" > /home/$username/locale
+        echo "$locale_code" | write_as_account "/home/$username/locale"
     else
         log "Skipping user locale: '$locale_code' isn't installed on this server (an admin can add it with 'opencli locale'), the account will use the server's default language"
     fi
@@ -1108,6 +1353,35 @@ mail_hash_scheme() {
     esac
 }
 
+# puts a password hash from the backup in the mail server's list, others can be editing it at the same time
+set_mailbox_password() {
+    local lock=/run/lock/opencli/usr_local_mail_openmail_docker-data_dms_config_postfix-accounts.cf.lock
+    mkdir -p -m 700 /run/lock/opencli
+    (
+        flock 8
+        awk -F'|' -v e="$1" -v h="$2" -v u="$3" 'tolower($1) == tolower(e) {print $1 "|" h "|" u; next} {print}' "$postfix_file" > "$postfix_file.import" && cat "$postfix_file.import" > "$postfix_file"
+        rm -f "$postfix_file.import"
+    ) 8>"$lock"
+}
+
+# makes the folder of a domain's mail and gives it to the account, $1 is <storage>/<domain>
+own_mail_dir() {
+    local parent name
+    parent=$(dirname "$1")
+    name=$(basename "$1")
+    if [[ "$parent" == "/home/$username/"* ]]; then
+        as_account mkdir -p -- "$parent"
+    fi
+    (
+        cd "$parent" || exit 1
+        # the account could have put a link there
+        if [[ "$parent" == "/home/$username/"* ]] && [ "$(pwd -P)" != "$(realpath /home)${parent#/home}" ]; then
+            exit 1
+        fi
+        [ ! -L "./$name" ] && mkdir -p "./$name" && chown -h "$username:$username" "./$name"
+    )
+}
+
 import_email_accounts_and_data() {
     log "Restoring email accounts and mailboxes"
 
@@ -1119,17 +1393,20 @@ import_email_accounts_and_data() {
 		# keep the messages with the account, so they aren't lost with the extracted backup
 		local kept="/home/$username/docker-data/volumes/${username}_html_data/_data/directadmin-mail"
 		# a name the website files don't use, theirs could be a link
-		{ [ -e "$kept" ] || [ -L "$kept" ]; } && kept+="-$timestamp"
-		if [ -n "$(find "$real_backup_files_path/imap" -type f \( -path '*/cur/*' -o -path '*/new/*' \) 2>/dev/null | head -1)" ]; then
-			rsync -a --exclude='dovecot*' "$real_backup_files_path/imap/" "$kept/" >>"$LOG_FILE" 2>&1
-			local reply_dir
+		as_account sh -c '[ -e "$1" ] || [ -L "$1" ]' sh "$kept" && kept+="-$timestamp"
+		local messages
+		messages=$(find "$real_backup_files_path/imap" -type f \( -path '*/cur/*' -o -path '*/new/*' \) 2>/dev/null | wc -l)
+		if [ "$messages" -gt 0 ]; then
+			local reply_dir mail_domain
 			for reply_dir in "$da_conf_dir"/*/email/reply; do
 				[ -d "$reply_dir" ] || continue
-				mkdir -p "$kept/$(basename "$(dirname "$(dirname "$reply_dir")")")"
-				cp -a "$reply_dir" "$kept/$(basename "$(dirname "$(dirname "$reply_dir")")")/autoresponders"
+				mail_domain=$(basename "$(dirname "$(dirname "$reply_dir")")")
+				mkdir -p "$real_backup_files_path/imap/$mail_domain"
+				cp -a "$reply_dir" "$real_backup_files_path/imap/$mail_domain/autoresponders"
 			done
-			chown -R "$username:$username" "$kept"
-			log "WARNING: the mail server isn't installed, so mailboxes aren't imported; their $(find "$kept" -type f \( -path '*/cur/*' -o -path '*/new/*' \) | wc -l) message(s) are kept in directadmin-mail/<domain>/<user>/Maildir/ in the account's files"
+			chown -R "$username:$username" "$real_backup_files_path/imap"
+			copy_as_account "$real_backup_files_path/imap" "$kept" --exclude='dovecot*' || log "WARNING: some messages couldn't be saved"
+			log "WARNING: the mail server isn't installed, so mailboxes aren't imported; their $messages message(s) are kept in directadmin-mail/<domain>/<user>/Maildir/ in the account's files"
 		else
 			log "WARNING: Skipping email imports due to mailserver not configured."
 		fi
@@ -1146,7 +1423,7 @@ import_email_accounts_and_data() {
 	openpanel_uid=$(id -u "$username")
 	local replies="/home/$username/docker-data/volumes/${username}_html_data/_data/directadmin-autoresponders"
 	# a name the website files don't use, theirs could be a link
-	{ [ -e "$replies" ] || [ -L "$replies" ]; } && replies+="-$timestamp"
+	as_account sh -c '[ -e "$1" ] || [ -L "$1" ]' sh "$replies" && replies+="-$timestamp"
 
 	local dir domain mail_dir store_dir user hash scheme email maildir quota line name targets target catchall boxes catchall_added=false
     for dir in "$da_conf_dir"/*/; do
@@ -1175,18 +1452,17 @@ import_email_accounts_and_data() {
 		    scheme=$(mail_hash_scheme "$hash")
 		    if [ -n "$scheme" ]; then
 				# openpanel format: <user>@<domain>|{SCHEME}<hash>|<uid>
-				awk -F'|' -v e="$email" -v h="{$scheme}$hash" -v u="$openpanel_uid" 'tolower($1) == tolower(e) {print $1 "|" h "|" u; next} {print}' "$postfix_file" > "$postfix_file.import" && cat "$postfix_file.import" > "$postfix_file"
-				rm -f "$postfix_file.import"
+				set_mailbox_password "$email" "{$scheme}$hash" "$openpanel_uid"
 		    else
 				log "WARNING: $email has a password hash OpenPanel's mail server can't read, set a new password for it in OpenPanel"
 		    fi
 
 		    maildir="$real_backup_files_path/imap/$domain/$user/Maildir"
 		    if [ -d "$maildir" ]; then
-				mkdir -p "$store_dir/$user"
-				if rsync -a --exclude='dovecot*' "$maildir/" "$store_dir/$user/" >>"$LOG_FILE" 2>&1; then
-					chown -R "$openpanel_uid:$openpanel_uid" "$store_dir/$user"
-					log "Restored $(find "$store_dir/$user" -type f \( -path '*/cur/*' -o -path '*/new/*' \) | wc -l) message(s) to $store_dir/$user"
+				# the new folders belong to the account, the mail server delivers as it too
+				chown -R "$username:$username" "$maildir"
+				if own_mail_dir "$store_dir" && copy_as_account "$maildir" "$store_dir/$user" --exclude='dovecot*'; then
+					log "Restored $(find "$maildir" -type f \( -path '*/cur/*' -o -path '*/new/*' \) | wc -l) message(s) to $store_dir/$user"
 				else
 					log "WARNING: Failed copying some messages of $email to $store_dir/$user"
 				fi
@@ -1241,8 +1517,8 @@ import_email_accounts_and_data() {
 		local reply
 		for reply in "$mail_dir"/reply/*.msg; do
 			[ -f "$reply" ] || continue
-			mkdir -p "$replies"
-			cp "$reply" "$replies/$(basename "$reply" .msg)@$domain.txt"
+			as_account mkdir -p -- "$replies"
+			write_as_account "$replies/$(basename "$reply" .msg)@$domain.txt" < "$reply"
 			log "WARNING: autoresponder for $(basename "$reply" .msg)@$domain isn't imported, OpenPanel has none; its message is saved in directadmin-autoresponders/ in the account's files"
 		done
 		if [ -s "$mail_dir/vacation.conf" ]; then
@@ -1250,7 +1526,6 @@ import_email_accounts_and_data() {
 		fi
 		[ "$boxes" -gt 0 ] && log "Imported $boxes mailbox(es) for $domain"
     done
-	[ -d "$replies" ] && chown -R "$username:$username" "$replies"
 	# after the mailboxes and forwarders, so the catch-all rules leave all of them out
 	if [ "$catchall_added" = true ]; then
 		opencli email-default_sync >/dev/null 2>&1 || log "WARNING: couldn't apply the imported catch-all addresses, save them once on OpenPanel's Catch-all page"
@@ -1356,7 +1631,7 @@ create_tmp_dir_and_path() {
 
 write_import_activity() {
     dry_run "Would write the import to /etc/openpanel/openpanel/core/users/$username/activity.log" && return
-    echo "$(date '+%Y-%m-%d %H:%M:%S')  $new_ip  Administrator ROOT user imported DirectAdmin backup file" > /etc/openpanel/openpanel/core/users/$username/activity.log
+    echo "$(date '+%Y-%m-%d %H:%M:%S')  $new_ip  $(imported_by) imported DirectAdmin backup file" > /etc/openpanel/openpanel/core/users/$username/activity.log
 }
 
 success_message() {
@@ -1370,6 +1645,7 @@ success_message() {
 
     dry_run "import process for user $username completed" && return
 
+    import_done=true
     log "SUCCESS: Import for user $username completed successfully."
 
     nohup opencli sentinel --action=user_create --title="User account '$username' imported from DirectAdmin backup" --message="User account '$username' has been successfully imported from backup file '$backup_filename'" >/dev/null 2>&1 &
@@ -1379,6 +1655,8 @@ success_message() {
 log_paths_are() {
     log "Log file: $LOG_FILE"
     log "PID: $pid"
+    # OpenAdmin shows this log only to this reseller, it looks for the line near the top
+    if [ -n "$reseller" ]; then log "Reseller: $reseller"; fi
 }
 
 start_message() {
@@ -1434,6 +1712,7 @@ main() {
     fi
     validate_plan_exists                                                       # check if provided plan exists
     install_dependencies                                                       # install commands we will use for this script
+    get_reseller_room                                                          # how much a reseller's account can take
     get_server_ipv4                                                            # used in dns zones
 
     # STEP 2. EXTRACT
@@ -1444,8 +1723,14 @@ main() {
 
     # STEP 3. IMPORT
     parse_da_metadata                                                          # get data and configurations
+    unpack_home_files                                                          # the home folder has its own archive
+    check_reseller_size                                                        # does it fit in the reseller's limits
+    check_backup_domains                                                       # no domains of other accounts
     create_new_user                                                            # create user data and container
-    dry_run "Would set unlimited quota during the import" || setquota -u $username 0 0 0 0 /  # set unlimited quota while we do import!
+    # set unlimited quota while we do import, but a reseller's account has to stay in its plan
+    if [ -z "$reseller" ]; then
+        dry_run "Would set unlimited quota during the import" || setquota -u $username 0 0 0 0 /
+    fi
     restore_files                                                              # domains/ and the home folder, after user-add so /home/$username belongs to the new user
     create_home_mountpoint                                                     # mount /var/www/html/ to /home/USERNAME
     get_mysql_type                                              # mysql or mariadb, path to socket and my.cnf logins
@@ -1457,11 +1742,11 @@ main() {
     restore_ssl                                                                # ssl certs
     restore_wordpress                                                          # import wp sites to sitemanager
     restore_startdate                                                          # account creation date
-    dry_run "Would restore quota" || opencli user-quota --update $username     # restore quota
 
     # STEP 4. IMPORT ENTERPRISE FEATURES
     import_email_accounts_and_data                                             # mailboxes, forwarders, catch-all
     ftp_accounts_import                                                        # ftp accounts
+    dry_run "Would restore quota" || opencli user-quota --update $username     # restore quota
 
 	restore_locale                                                             # language
     reload_user_quotas                                                         # refresh du and inodes
