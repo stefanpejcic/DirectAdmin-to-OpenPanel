@@ -1164,6 +1164,19 @@ restore_mysql() {
 
 # ======================================================================
 # CRONJOB
+# older accounts run their jobs in their own cron container, for the others the server runs them and there's nothing to start
+has_cron_service() {
+    as_account awk '
+        /^[^ \t#]/ { services = /^services:/; next }
+        services && /^[ \t]+[^ \t#]/ {
+            match($0, /^[ \t]+/)
+            if (!indent) indent = RLENGTH
+            if (RLENGTH == indent && /^[ \t]+["\047]?cron["\047]?[ \t]*:/) found = 1
+        }
+        END { exit !found }
+    ' "/home/$username/docker-compose.yml" 2>/dev/null
+}
+
 restore_cron() {
     log "Restoring cron jobs"
 
@@ -1179,6 +1192,13 @@ restore_cron() {
     local new_crons="$backup_dir/.crons.ini"
     : > "$new_crons"
 
+    # the cron container reads a seconds field first, so a plain "*" there would run the job every second of its minute
+    local own_service=false seconds=""
+    if has_cron_service; then
+        own_service=true
+        seconds="0 "
+    fi
+
     # PHP jobs run in the account's own PHP container
     local default_php php_container
     default_php=$(read_env DEFAULT_PHP_VERSION)
@@ -1191,7 +1211,6 @@ restore_cron() {
         cron_line="${cron_line#*=}"
         [[ -z "${cron_line//[[:space:]]/}" ]] && continue
 
-        # ofelia reads a seconds field first, so a plain "*" there would run the job every second of its minute
         if [[ "$cron_line" =~ ^[[:space:]]*@ ]]; then
             schedule=$(awk '{print $1}' <<< "$cron_line")
             command=$(sed -E 's/^[[:space:]]*[^[:space:]]+[[:space:]]+//' <<< "$cron_line")
@@ -1200,7 +1219,7 @@ restore_cron() {
                 continue
             fi
         else
-            schedule="0 $(awk '{print $1, $2, $3, $4, $5}' <<< "$cron_line")"
+            schedule="${seconds}$(awk '{print $1, $2, $3, $4, $5}' <<< "$cron_line")"
             command=$(sed -E 's/^[[:space:]]*([^[:space:]]+[[:space:]]+){5}//' <<< "$cron_line")
         fi
         job_found=true
@@ -1235,7 +1254,9 @@ restore_cron() {
     done < "$crontab"
 
     write_as_account "$ofelia_cron_path" < "$new_crons"
-    if [ "$job_found" = true ] && [ "$active_found" = false ]; then
+    if [ "$job_found" = true ] && [ "$own_service" = false ]; then
+        log "Converted crontab to: $ofelia_cron_path"
+    elif [ "$job_found" = true ] && [ "$active_found" = false ]; then
         log "Converted crontab to Ofelia config at: $ofelia_cron_path, all jobs disabled so the cron service isn't started"
     elif [ "$job_found" = true ]; then
         log "Converted crontab to Ofelia config at: $ofelia_cron_path"
